@@ -1,115 +1,103 @@
-# BMI088 姿态解算库 + VOFA 测试程序
+# BMI088 姿态解算库 · 使用说明
 
-面向智能车比赛的 BMI088 六轴 IMU 库：**SPI 驱动 + 四元数中值积分 + 6 状态卡尔曼滤波（ESKF）+ 欧拉角/四元数输出 + VOFA 上位机测试**。
+面向智能车比赛的 BMI088 六轴 IMU 库：**SPI 驱动 + 四元数中值积分 + 6 状态卡尔曼滤波（ESKF）+ 欧拉角/四元数输出 + VOFA+ 上位机测试**。
 
-主函数里只需要 2 行调用；驱动与姿态解算不依赖 HAL，换 MCU 只改一个移植层文件。
+- `main()` 里只留 3 行调用；
+- 驱动、姿态解算都是纯 C，不含 HAL，换 MCU 只改一个移植层文件；
+- 附带 PC 端单元测试，不需要硬件就能验证算法。
 
----
-
-## 1. 特性
-
-| 功能 | 说明 |
-|------|------|
-| BMI088 驱动 | 加速度计 + 陀螺仪独立片选，软复位、量程/带宽/ODR 配置、温度读取，自动处理加速度计 SPI 的 dummy 字节 |
-| 姿态传播 | 四元数**中值积分**（用相邻两拍角速度的平均值积分，误差 O(dt³)） |
-| 数据融合 | **6 状态误差状态卡尔曼滤波**：姿态误差 δθ(3) + 陀螺零偏 δb(3)，用加速度计做观测量 |
-| 输出 | 四元数 `[w,x,y,z]`、欧拉角（ZYX，单位度/弧度） |
-| 上电标定 | 静止自动估计陀螺零偏，并用加速度计做初始水平对准 |
-| 抗动态加速度 | 加速度模长门限 + 零偏学习门控，避免刹车/转弯把姿态和零偏带偏 |
-| 采样 | TIM4 500 Hz 中断采样，实测 dt（中断被推迟也不会丢时间） |
-| 上位机 | VOFA+ JustFloat，15 通道，460800 波特率 |
-| 可移植 | `bmi088.c` / `bmi088_ahrs.c` 纯 C，不含任何 MCU 头文件；移植只实现 5 个回调 |
-| 可验证 | `Tests/` 下有 PC 端单元测试（模拟 SPI 的 BMI088 + 姿态数值仿真） |
+> 本文档按「先跑起来 → 再看懂 → 最后移植/调参」的顺序组织。
+> 只想知道怎么用，看第 1、2 章；遇到问题看第 5 章；想了解原理看第 7 章。
 
 ---
 
-## 2. 目录结构
+## 目录
 
-```
-Core/Inc/
-  bmi088.h             BMI088 寄存器/配置/数据结构/API
-  bmi088_port.h        移植层接口（5 个回调）
-  bmi088_ahrs.h        四元数 + ESKF 姿态解算 API
-  bmi088_app.h         应用层：初始化 / 定时任务 / VOFA 通道定义
-  vofa.h               VOFA+ JustFloat 发送（移植自 NJOSENS_MORTOR_C8T6）
-  tim.h                TIM4（500 Hz 采样时基）
-Core/Src/
-  bmi088.c             驱动实现（含时序、换算、安装方向重映射）
-  bmi088_port_stm32.c  STM32 HAL 移植层（SPI1 + PA4/PB0 片选）★移植只改这里
-  bmi088_ahrs.c        中值积分 + 卡尔曼滤波 + 四元数/欧拉角
-  bmi088_app.c         应用层：标定状态机、采样中断、VOFA 组帧
-  vofa.c
-  tim.c
-  main.c               只保留 BMI088_App_Init() / BMI088_App_Loop()
-Tests/                 PC 端单元测试（不参与固件编译）
-```
-
-数据流：
-
-```
-TIM4 更新中断 (500 Hz)
-   └─ BMI088_App_TIM_ISR()
-        ├─ BMI088_Read()      读一帧加速度/角速度（SPI，约 20 µs）
-        └─ AHRS_Update()      中值积分 + 卡尔曼融合
-main 主循环
-   └─ BMI088_App_Loop()      50 Hz 通过 VOFA 上传姿态、原始数据、状态
-```
+1. [快速上手（5 分钟）](#1-快速上手5-分钟)
+2. [在代码里使用](#2-在代码里使用)
+3. [常用修改一览](#3-常用修改一览)
+4. [参数整定](#4-参数整定)
+5. [结果判读与调试](#5-结果判读与调试)
+6. [文件结构与数据流](#6-文件结构与数据流)
+7. [算法说明](#7-算法说明)
+8. [移植到其它工程](#8-移植到其它工程)
+9. [测试与验证](#9-测试与验证)
+10. [资源占用](#10-资源占用)
+11. [常见问题 FAQ](#11-常见问题-faq)
 
 ---
 
-## 3. 快速开始
+## 1. 快速上手（5 分钟）
 
-### 3.1 编译
+### 1.1 硬件接线
 
-工程是 STM32CubeMX 生成的 CMake 工程（VS Code + CMake Tools / Ninja）。
+| BMI088 模块 | STM32F103C8T6 | 说明 |
+|---|---|---|
+| VCC | 3.3V | **不要接 5V** |
+| GND | GND | 必须共地 |
+| SCL / SCK | PA5 | SPI1_SCK |
+| SDA / SDI / MOSI | PA7 | SPI1_MOSI |
+| SDO / MISO | PA6 | SPI1_MISO |
+| CSB1（加速度计片选） | PA4 | 低电平选中 |
+| CSB2（陀螺仪片选） | PB0 | 低电平选中 |
+| INT1 / INT3 | 不接 | 本工程用定时器轮询，不用中断引脚 |
+| USB 转串口 RX | PA9（USART1_TX） | VOFA+ 数据 |
+| USB 转串口 GND | GND | 与板子共地 |
+
+> 有些模块把两颗芯片的片选引成 CS1/CS2，有些丝印是 `ACC_CS` / `GYRO_CS`，对应关系以模块原理图为准；
+> 如果接反了，初始化会返回“ID 不正确”（见 5.2）。
+
+### 1.2 编译下载
+
+工程是 STM32CubeMX 生成的 CMake 工程（VS Code + CMake Tools + Ninja）。
 
 ```bash
 cmake --preset Release
 cmake --build build/Release
 ```
 
-`build/Release/bmi088_test.elf` 即可烧录。
+烧录 `build/Release/bmi088_test.elf`。
 
-> **建议用 Release 构建**。Debug（-O0）下软浮点滤波明显更慢；如果需要单步调试，
-> 可以把 `AHRS_Update()` 从定时器中断挪到主循环（见第 6 节），或在 `CMakeLists.txt`
-> 里给库文件单独加 `-O2`。
+> **比赛/日常使用请用 Release**。Debug 是 `-O0`，软浮点滤波会慢 2~3 倍；
+> 需要单步调试滤波过程时，可以把 `AHRS_Update()` 挪到主循环（见 8.3）。
 
-### 3.2 上电流程
+### 1.3 上电
 
-1. 上电后 **保持车身静止约 1 秒**（500 个静止样本的零偏标定）；
-2. 标定完成后自动进入运行状态，开始输出姿态；
-3. 如果传感器没接好，程序不会死机：每 500 ms 重试一次，接好后自动恢复。
+1. 上电后 **保持板子完全静止约 1 秒**（500 个静止样本的陀螺零偏标定）；
+2. 标定完成后自动进入运行状态，VOFA 通道 14 从 `1` 变成 `2`；
+3. 传感器没接好也不会死机：程序每 500 ms 重试一次，接好后自动恢复。
 
-### 3.3 VOFA+ 设置
+### 1.4 VOFA+ 设置
 
 1. 数据格式选 **JustFloat**；
-2. 串口波特率 **460800**；
-3. 通道数 **15**（JustFloat 会自动识别，按下面顺序显示）。
+2. 串口波特率 **460800**，8N1；
+3. 通道数 **15**（JustFloat 会自动识别帧长，不用手动填）。
 
 | 通道 | 含义 | 单位 | 通道 | 含义 | 单位 |
 |----:|------|------|---:|------|------|
 | 0 | roll 横滚 | ° | 8 | acc_y | m/s² |
 | 1 | pitch 俯仰 | ° | 9 | acc_z | m/s² |
 | 2 | yaw 偏航 | ° | 10 | gyro_x | °/s |
-| 3 | qw | - | 11 | gyro_y | °/s |
-| 4 | qx | - | 12 | gyro_z | °/s |
-| 5 | qy | - | 13 | 温度 | °C |
-| 6 | qz | - | 14 | 状态：0=INIT 1=CALIB 2=RUN 3=ERROR | - |
+| 3 | qw | – | 11 | gyro_y | °/s |
+| 4 | qx | – | 12 | gyro_z | °/s |
+| 5 | qy | – | 13 | 温度 | °C |
+| 6 | qz | – | 14 | 状态：0=INIT 1=CALIB 2=RUN 3=ERROR | – |
 | 7 | acc_x | m/s² | | | |
 
-> 状态通道一直是 3，说明传感器初始化失败：用调试器看 `g_bmi088_app.init_status`
-> （-2 = 加速度计 ID 错，-3 = 陀螺仪 ID 错）。
+### 1.5 第一次使用检查清单
 
-### 3.4 典型波形
-
-- 静止时 roll/pitch 应在 0° 附近，抖动 < 0.5°；
-- 绕 Z 轴转动，yaw 跟着变化，roll/pitch 基本不动；
-- 把板子倾斜 90°，roll 或 pitch 应稳定在 ±90°（不要出现缓慢漂移）；
-- 温度通道应接近室温。
+- [ ] 通道 14 = **2**（不是 1/3）；
+- [ ] 板子水平静止：roll/pitch ≈ 0°，acc ≈ `[0, 0, 9.8]`；
+- [ ] 板子倾斜 90°：roll（或 pitch）稳定在 ±90°，不是缓慢爬升；
+- [ ] 绕 Z 轴慢慢转一圈：yaw 跟着变，roll/pitch 基本不动；
+- [ ] 温度通道接近室温（十几到二十几度）；
+- [ ] 静止时 gyro 三轴都在 ±1 °/s 以内（越小说明零偏标定越好）。
 
 ---
 
-## 4. main.c 里只有这些
+## 2. 在代码里使用
+
+### 2.1 main.c 只需要这些
 
 ```c
 #include "bmi088_app.h"
@@ -123,258 +111,422 @@ int main(void)
   MX_USART1_UART_Init();
   MX_TIM4_Init();
 
-  BMI088_App_Init();
+  BMI088_App_Init();          /* ≈160 ms，失败不阻塞，会自动重试 */
 
   while (1)
   {
-    BMI088_App_Loop();
+    BMI088_App_Loop();        /* 非阻塞：VOFA 上传 + 失败重试 */
   }
 }
 ```
 
----
+`BMI088_App_Init()` 返回 `BMI088_OK`（0）或错误码；不检查也能正常工作（内部进入 ERROR 状态并重试）。
 
-## 5. 移植到自己的工程
+### 2.2 读取姿态
 
-### 5.1 分层
-
-```
-应用层  bmi088_app.c      ← STM32 相关（定时器、VOFA），可按需替换
-解算层  bmi088_ahrs.c     ← 纯 C，与硬件无关
-驱动层  bmi088.c          ← 纯 C，只调用 bmi088_port_t
-移植层  bmi088_port_stm32.c ← 唯一需要按平台改写的文件
-```
-
-### 5.2 移植层接口（`bmi088_port.h`）
+应用层已经把最新姿态放在全局对象 `g_bmi088_app` 里：
 
 ```c
-typedef struct bmi088_port
-{
-    void    (*cs_acc)(uint8_t level);      /* 1=释放, 0=选中 */
-    void    (*cs_gyro)(uint8_t level);
-    int32_t (*spi_transfer)(uint8_t *tx, uint8_t *rx, uint16_t len); /* 0=成功 */
-    void    (*delay_ms)(uint32_t ms);
-    void    (*init)(void);                 /* 可选，CS 引脚初始化；可为 NULL */
-} bmi088_port_t;
+#include "bmi088_app.h"
+
+ahrs_quat_t  q;
+ahrs_euler_t e;
+float        bias[3];
+
+/* ⚠ 姿态是在 TIM4 中断里更新的，主循环读取时要和中断互斥，避免读到一半 */
+uint32_t primask = __get_PRIMASK();
+__disable_irq();
+AHRS_GetQuaternion(&g_bmi088_app.ahrs, &q);
+AHRS_GetBias(&g_bmi088_app.ahrs, bias);  /* 零偏估计，rad/s */
+__set_PRIMASK(primask);
+
+AHRS_QuatToEuler(&q, &e);                /* e.roll / e.pitch / e.yaw，单位度 */
+
+if (g_bmi088_app.state == BMI088_APP_STATE_RUN) { /* 标定完成，数据可用 */ }
 ```
 
-**换成别的 MCU / 别的 SPI**：复制 `bmi088_port_stm32.c`，把 4 个 HAL 调用换成你的
-平台函数，然后：
+常用接口：
+
+| 函数 | 说明 |
+|---|---|
+| `AHRS_GetQuaternion(&ahrs, &q)` | 取四元数 `[w,x,y,z]`（机体系→世界系） |
+| `AHRS_GetEuler(&ahrs, &e)` | 取欧拉角，单位 **度**，ZYX 顺序 |
+| `AHRS_GetEulerRad(&ahrs, &r, &p, &y)` | 取欧拉角，单位 **弧度** |
+| `AHRS_GetBias(&ahrs, bias)` | 取三轴陀螺零偏，rad/s |
+| `AHRS_Reset(&ahrs, acc, bias)` | 用当前加速度重新做水平对准（yaw 归 0） |
+| `AHRS_QuatToEuler / AHRS_QuatFromEuler` | 四元数 ↔ 欧拉角换算工具 |
+
+### 2.3 只想要驱动，或只想要算法
+
+三层可以单独拆开用，头文件互不依赖 HAL。
+
+**只用 BMI088 驱动**（自己写滤波/控制）：
 
 ```c
-bmi088_config_t cfg = BMI088_CONFIG_DEFAULT;
-bmi088_t imu;
-BMI088_Init(&imu, &你的_port, &cfg);
-bmi088_data_t data;
-BMI088_Read(&imu, &data);                  /* data.gyro: rad/s, data.acc: m/s² */
-```
+#include "bmi088.h"
+#include "bmi088_port.h"     /* 本工程已提供 bmi088_port_stm32 */
 
-如果只是换 SPI 外设/引脚，改 `bmi088_port_stm32.c` 里的 `hspi1`、
-`bmi088_port_init()` 和 `main.h` 中的 `ACC_CS_*` / `GYRO_CS_*` 宏即可。
-
-### 5.3 时间基准
-
-`AHRS_Update()` 需要传入本次采样的 `dt`（秒）。推荐做法：
-
-- 用一个 1 MHz 计数的定时器产生采样中断，在中断里读 `CNT` 求差得到 dt
-  （本工程 `app_measure_dt()` 就是这么做的）；
-- 没有条件时也可以直接传固定值 `1.0f / 采样率`，只要中断周期稳定。
-
-### 5.4 只想要库，不要 app 层？
-
-完全没问题。删掉 `bmi088_app.c/h`、`vofa.c/h`，在自己的定时器里：
-
-```c
-static ahrs_t ahrs;
 static bmi088_t imu;
 
 void IMU_Init(void)
 {
     bmi088_config_t cfg = BMI088_CONFIG_DEFAULT;
     BMI088_Init(&imu, &bmi088_port_stm32, &cfg);
-    AHRS_Init(&ahrs, NULL, NULL, NULL);   /* 也可以传入标定好的零偏 */
 }
 
-void IMU_Task_1kHz(void)                  /* 定时器中断里调用 */
+void IMU_Read(bmi088_data_t *d)
 {
-    bmi088_data_t d;
-    BMI088_Read(&imu, &d);
-    AHRS_Update(&ahrs, d.gyro, d.acc, 0.001f);
-
-    ahrs_euler_t e;
-    AHRS_GetEuler(&ahrs, &e);             /* e.roll / e.pitch / e.yaw，单位度 */
+    BMI088_Read(&imu, d);    /* d->acc: m/s², d->gyro: rad/s, d->temp: °C */
 }
 ```
+
+**只用姿态解算**（例如把 MPU6050 的数据喂进来）：
+
+```c
+#include "bmi088_ahrs.h"
+
+static ahrs_t ahrs;
+
+void AHRS_Start(void)
+{
+    AHRS_Init(&ahrs, NULL, NULL, NULL);      /* 参数默认，单位四元数起步 */
+}
+
+void AHRS_Step(const float gyro_rad_s[3], const float acc_m_s2[3], float dt)
+{
+    AHRS_Update(&ahrs, gyro_rad_s, acc_m_s2, dt);
+
+    ahrs_euler_t e;
+    AHRS_GetEuler(&ahrs, &e);
+}
+```
+
+> 输入要求：`gyro` 单位 rad/s、`acc` 单位 m/s²，都是**机体系**；
+> 加速度静止时模长要接近 9.80665，否则会被模长门限跳过（见 4、5.3）。
 
 ---
 
-## 6. 姿态解算算法
+## 3. 常用修改一览
 
-### 6.1 坐标系约定
+| 想改什么 | 改哪里 | 怎么改 |
+|---|---|---|
+| 采样/融合频率（默认 500 Hz） | `Core/Src/tim.c` | `htim4.Init.Prescaler` / `htim4.Init.Period`；`dt` 由计数器实测，代码自动适应 |
+| 加速度计量程（默认 ±6g） | `BMI088_CONFIG_DEFAULT` | `acc_range` 取 `BMI088_ACC_RANGE_3G/6G/12G/24G` |
+| 加速度计 ODR（默认 800 Hz） | 同上 | `acc_odr` 取 `BMI088_ACC_ODR_xxx`，建议不低于采样率 |
+| 陀螺量程（默认 ±1000 dps） | 同上 | `gyro_range`，猛打方向/碰撞多可换 ±2000 |
+| 陀螺带宽（默认 116 Hz@1000 Hz） | 同上 | `gyro_bw`，车振动大可用 `BMI088_GYRO_BW_47_400`（需相应降采样率） |
+| IMU 旋转安装 | `bmi088_config_t.mount_axis / mount_sign` | 见 5.4 |
+| VOFA 上传频率（默认 50 Hz） | `Core/Inc/bmi088_app.h` | `BMI088_APP_VOFA_HZ` |
+| VOFA 通道数 | `Core/Inc/vofa.h` + `bmi088_app.c` | `DATA_NUM` 与 `app_vofa_send()` 里的 `Vofa_Data_Write` 对应修改 |
+| 标定采样数（默认 500 个） | `Core/Inc/bmi088_app.h` | `BMI088_APP_CALIB_SAMPLES` |
+| 滤波参数 | `Core/Inc/bmi088_ahrs.h`（或 `bmi088_app.h` 的 `BMI088_APP_AHRS_CFG`） | 改 `AHRS_CONFIG_DEFAULT`，整定方法见第 4 章 |
 
-- `q = [qw, qx, qy, qz]` 表示 **机体系 → 世界系** 的旋转（右手系）；
-- 世界系 Z 轴竖直向上，重力加速度为 `[0, 0, +g]`；
-- 静止水平放置时 BMI088 加速度计输出约 `[0, 0, +9.80665]`，与约定一致；
-- 欧拉角采用航空顺序 ZYX（yaw → pitch → roll），`roll/pitch ∈ [-180°,180°]/[-90°,90°]`。
+---
 
-### 6.2 中值积分（姿态传播）
+## 4. 参数整定
 
-陀螺仪输出的是角速度，一个周期内用**前后两拍的平均值**作为等效角速度：
+默认参数在 [bmi088_ahrs.h](Core/Inc/bmi088_ahrs.h)：
 
+```c
+#define AHRS_CONFIG_DEFAULT { 1.0e-6f, 1.0e-7f, 1.0e-2f, 0.03f, 0.2f }
+/*                     q_angle  q_bias  r_accel acc_gate bias_max */
 ```
-ω_mid = ( ω(k-1) + ω(k) ) / 2 - bias
-Δq    = [ cos(|ω_mid|dt/2),  sin(|ω_mid|dt/2) · ω_mid/|ω_mid| ]
-q(k)  = normalize( q(k-1) ⊗ Δq )
-```
-
-相比“直接用当前角速度积分”的欧拉法，中值积分把截断误差从 O(dt²) 降到 O(dt³)；
-`sin/cos` 在小角度时用泰勒展开（`sin(x)/x ≈ 1/2 - x²/48`），中断里没有三角函数。
-
-### 6.3 卡尔曼滤波（ESKF）
-
-状态取误差量 `x = [δθ(3), δb(3)]`：δθ 为姿态误差旋转矢量（机体系），δb 为陀螺零偏误差。
-
-**预测**
-
-```
-δθ' = -[ω×]·δθ - δb + n_θ
-δb' = n_b
-
- F  = [ I-[ω×]dt   -I·dt ]      Q = diag(q_angle, q_angle, q_angle,
-        [    0         I   ]              q_bias,  q_bias,  q_bias)·dt
- P' = F·P·Fᵀ + Q
-```
-
-**量测**（加速度计）
-
-```
-h(q) = R(q)ᵀ·[0,0,1]          预测的重力方向（机体系）
-ν    = a/|a| - h              新息
-H    = [h×]                   3×3 观测矩阵
-S    = H·Pθθ·Hᵀ + R
-K    = P·Hᵀ·S⁻¹
-δθ̂   = K1·ν ,  δb̂ = K2·ν
-q    ← q ⊗ Δq(δθ̂) ,  bias ← bias + δb̂
-P    ← (I - K·H)·P
-```
-
-对 3 维姿态误差做滤波（而不是 4 维四元数）避免了四元数范数方向的不可观状态，
-矩阵只有 3×3，`AHRS_Update()` 的栈占用 648 字节。
-
-### 6.4 两个工程上的处理（重要）
-
-1. **绕重力轴的旋转不可观**：加速度计感知不到偏航。代码把 `δθ̂`、`δb̂` 在重力方向
-   上的分量投影掉，否则噪声会在偏航角和偏航零偏上慢慢积分，出现每分钟几度的漂移。
-2. **零偏学习门控**：只有“加速度模长非常接近 1g 且新息很小”的样本才更新零偏。
-   否则刹车/转弯的动加速度会被误学成陀螺零偏，而零偏一旦学错会长时间污染姿态。
-
-### 6.5 默认参数
-
-`AHRS_CONFIG_DEFAULT` = `{ q_angle, q_bias, r_accel, acc_gate, bias_max }`
 
 | 参数 | 默认值 | 作用 | 调大 | 调小 |
 |------|--------|------|------|------|
-| `q_angle` | 1e-6 | 姿态过程噪声 (rad²/s) | 更信任加速度计、倾斜收敛快、振动下更抖 | 更信任陀螺、更平滑 |
-| `q_bias` | 1e-7 | 零偏随机游走 ((rad/s)²/s) | 零偏跟踪快，但更易被运动加速度带偏 | 零偏更稳定 |
+| `q_angle` | 1e-6 | 姿态过程噪声 (rad²/s) | 更信任加速度计、倾斜跟随快、振动下更抖 | 更信任陀螺、更平滑 |
+| `q_bias` | 1e-7 | 零偏随机游走 ((rad/s)²/s) | 零偏跟踪快，但更容易被运动加速度带偏 | 零偏更稳定 |
 | `r_accel` | 0.01 | 归一化加速度量测噪声 | 更信任陀螺、抗振动/加减速 | 更信任加速度计 |
-| `acc_gate` | 0.03 | 加速度模长门限（`abs(|a|/g - 1)`） | 允许更大动态加速度参与修正 | 更严格，动态加速度直接跳过 |
-| `bias_max` | 0.2 rad/s | 零偏限幅 | - | - |
+| `acc_gate` | 0.03 | 加速度模长门限 `abs(\|a\|/g − 1)` | 允许更大的动态加速度参与修正 | 更严格，动态加速度直接跳过 |
+| `bias_max` | 0.2 | 零偏估计限幅 (rad/s) | – | – |
 
-**整定建议（智能车）**
+**按场景调整：**
 
-- 赛道平整、主要用 yaw 控制：保持默认即可；yaw 由陀螺积分，加速度计只纠正 roll/pitch。
-- 车振动大、roll/pitch 抖：把 `r_accel` 加到 `0.05~0.1`，或把 `q_angle` 减到 `1e-7`。
-- 长直道 yaw 慢慢跑偏：先确认上电标定时车是静止的；仍偏大说明零偏随温度漂移，
-  可把 `q_bias` 适当加大（如 `1e-6`）或缩短两次标定的间隔。
-- 急刹车时 pitch 被拉偏：把 `acc_gate` 减到 `0.02`；代价是颠簸时更容易跳过修正。
-- 需要更快跟随真实倾斜（例如坡道）：把 `q_angle` 加到 `1e-5`。
+| 现象 | 建议 |
+|---|---|
+| 车振动大、roll/pitch 抖 | `r_accel` → 0.05~0.1，或 `q_angle` → 1e-7 |
+| 需要更快跟随真实倾斜（坡道） | `q_angle` → 1e-5 |
+| 急刹车/急加速时 pitch 被拉偏 | `acc_gate` → 0.02 |
+| 静止时姿态仍有缓慢漂移 | 先查标定（5.2），再考虑 `q_bias` → 1e-6 |
+| 小车主要用 yaw，roll/pitch 只是参考 | 保持默认即可，yaw 不受加速度计影响 |
 
-也可以在 PC 上先用 `Tests/test_ahrs 1e-5 1e-7 0.02` 这种形式对比指标，再烧到板子上。
+调参前建议先在 PC 上跑仿真对比：
 
----
+```bash
+# 参数顺序：q_angle q_bias r_accel
+./Tests/bin/test_ahrs.exe 1e-5 1e-7 0.02
+```
 
-## 7. 外设配置（`.ioc` 已改好）
-
-| 外设 | 配置 | 用途 |
-|------|------|------|
-| SPI1 | Master，Mode 3（CPOL=High/CPHA=2Edge），9 MHz，软件 NSS | BMI088 |
-| PA4 | GPIO 输出，默认高，标签 `ACC_CS` | 加速度计片选 |
-| PB0 | GPIO 输出，默认高，标签 `GYRO_CS` | 陀螺仪片选 |
-| USART1 | 460800 8N1，TX=PA9 | VOFA+ |
-| TIM4 | 72 MHz / 72 = 1 MHz 计数，ARR=1999 → **500 Hz** 更新中断，优先级 1 | 采样时基 |
-
-本工程相对原始工程还改了：
-
-- `stm32f1xx_hal_conf.h`：打开 `HAL_TIM_MODULE_ENABLED`；
-- `STM32F103xx_FLASH.ld` 与 `.ioc`：栈从 0x400 增加到 **0x800**（滤波矩阵需要约 700 字节栈）；
-- `cmake/stm32cubemx/CMakeLists.txt`：加入 `tim.c`；
-- 顶层 `CMakeLists.txt`：加入 `bmi088*.c` / `vofa.c`。
-
-> 改了采样率？只改 TIM4 的 `Period`（和 `Prescaler`）即可：`dt` 由计数器实测，
-> 代码会自动适应；加速度计/陀螺仪的 ODR 在 `BMI088_CONFIG_DEFAULT` 里改。
+输出里的 `[static]`（静止漂移）、`[converge]`（收敛速度）、`[dynamic]`（动态误差）可以直接横向比较。
 
 ---
 
-## 8. 常见问题
+## 5. 结果判读与调试
 
-**Q1：状态通道一直是 3（ERROR），读不到 ID**
+### 5.1 正常表现
 
-- 检查 3.3 V 供电、GND 共地；
-- 检查 SPI1 的 SCK/MISO/MOSI（PA5/PA6/PA7）和两个片选（PA4/PB0）；
-- 用调试器看 `g_bmi088_app.init_status`：`-2` = 加速度计 ID 不是 0x1E，`-3` = 陀螺仪不是 0x0F；
-- BMI088 对 SPI 模式有要求：必须是 Mode 3（或 Mode 0），本工程已配置为 Mode 3。
+| 场景 | 期望 |
+|---|---|
+| 水平静止 | roll/pitch ≈ 0°（±0.5°），acc ≈ `[0, 0, 9.8]`，gyro 三轴 ≤ ±1 °/s |
+| 倾斜 90° | roll 或 pitch 到 ±90°，**稳定不爬升** |
+| 绕 Z 轴旋转 | yaw 跟随，roll/pitch 基本不变 |
+| 绕 X/Y 轴旋转 | roll/pitch 跟随；yaw 会因为欧拉角分解而跟着变化（正常现象） |
+| 用力晃动后放下 | 0.5~1 s 内 roll/pitch 自动回正；yaw 的变化会保留（无绝对航向参考） |
 
-**Q2：VOFA 没有波形**
+### 5.2 调试器里值得看的变量（`g_bmi088_app`）
 
-- 数据格式是否选了 **JustFloat**、波特率 **460800**、通道数 **15**；
-- 串口 TX 是否接对（PA9 → USB 转串口 RX）；
-- 上电后先看状态通道：0/1 表示还在初始化/标定，3 表示初始化失败。
+| 变量 | 含义 | 正常值 |
+|---|---|---|
+| `state` | 0=INIT 1=CALIB 2=RUN 3=ERROR | 上电 1 s 后为 2 |
+| `init_status` | 初始化返回码 | 0；`-2` 加速度计 ID 错，`-3` 陀螺仪 ID 错，`-4` SPI 失败 |
+| `ahrs.bias[3]` | 陀螺零偏估计 (rad/s) | 标定后 < 0.01（≈0.6 °/s） |
+| `sample_count` | 运行后累计样本 | 每 2 ms +1 |
+| `acc_used_count` | 其中用到加速度计的次数 | 静止时应 ≈ `sample_count` |
+| `read_error` | SPI 读失败次数 | 0 |
+| `dt` | 最近一次采样周期 | ≈ 0.002 s |
 
-**Q3：yaw 会慢慢漂移**
+如果 `acc_used_count / sample_count` 明显小于 1，说明加速度计修正被门限大量跳过
+（振动或持续加减速），此时 roll/pitch 只靠陀螺积分，会慢慢漂——可以把 `acc_gate` 放宽。
 
-6 轴 IMU 没有磁力计，yaw 只能靠陀螺积分，零偏误差会直接积分成角度漂移，这是原理决定的。
-本库通过“上电静止标定 + 卡尔曼零偏估计”把漂移压到很小（仿真中 60 s < 0.3°），
-但温度变化、剧烈振动仍会带来残余漂移。智能车通常每次发车前重新上电标定即可。
+### 5.3 为什么 yaw 会“自己旋转”（重点）
 
-**Q4：急加速/急刹车时 pitch 或 roll 跳变**
+这是 6 轴 IMU 的**原理性现象**，不是滤波器坏了：
 
-加速度计测量的是“比力”，刹车时水平方向也有加速度，会被误认为重力方向。
-本库用 `acc_gate` 把模长明显偏离 1g 的样本跳过（默认 3%），因此 0.3g 以上的持续
-加减速不会影响姿态；更小的加速度仍会带来少量倾斜误差，这是 6 轴 IMU 的固有限制。
-有轮速/编码器时可以用向心加速度做补偿，再进一步收紧门限。
+```
+yaw = ∫ (gyro_z − 零偏) dt
+```
 
-**Q5：Debug 构建下姿态更新很慢/中断占用高**
+加速度计只能感知重力方向，约束 roll/pitch，对绕重力轴的旋转（yaw）没有任何信息。
+代码里也刻意做了处理：把加速度修正量投影到重力垂直面（[bmi088_ahrs.c](Core/Src/bmi088_ahrs.c)
+中“绕重力轴的旋转不可观”一段），不让它污染 yaw。所以 yaw 只能靠陀螺积分，
+**残余零偏会 1:1 积分成角度漂移**：剩 0.5 °/s 就是 30°/min。
 
-Debug 是 `-O0`，软浮点运算没有优化。比赛请用 Release；或把 `AHRS_Update()` 从
-定时器中断移到主循环（采样仍在中断里，主循环检测到新样本再解算）。
+残余零偏主要来自：
 
-**Q6：板子旋转安装怎么办？**
+1. **温漂**（最符合“运行一段时间后才开始转”）：芯片跑几分钟后温度上升，零偏跟着变；
+2. **上电标定不干净**：标定那 1 秒里板子动过；
+3. **振动/安装应力**：电机一转，MEMS 零偏会随振动偏移。
 
-不用在应用层转换，直接改配置里的安装方向即可：
+**三步定位：**
+
+1. 断电重上电，手离开板子，等通道 14 = 2；用调试器看 `g_bmi088_app.ahrs.bias[3]`，
+   正常应 < 0.01 rad/s。如果接近 ±0.2（限幅值），说明标定被破坏或零偏估计跑飞了。
+2. 板子放桌上 60 s，记录 yaw 变化速率，和通道 12（gyro_z）比较：
+   - 两者一致 → 纯零偏，属于正常物理现象；
+   - yaw 在转但 gyro_z ≈ 0 → 看下一步。
+3. 对比 `acc_used_count` 和 `sample_count`：如果加速度计修正大部分被跳过，
+   roll/pitch 也会漂。另外确认烧录的固件、VOFA 通道顺序没有被改动过。
+
+**实用对策：**
+
+- 智能车只需**相对航向**：每次发车前把当前朝向置 0，用相对 yaw 控制。可以自己加一个函数
+  （不改滤波器内部，只旋转四元数）：
+
+  ```c
+  /* 把当前朝向置为 0°，保留 roll/pitch。建议在标定完成后、发车前调用一次。 */
+  void AHRS_ResetYaw(ahrs_t *a)
+  {
+      ahrs_euler_t e;
+      AHRS_QuatToEuler(&a->q, &e);
+      e.yaw = 0.0f;
+      AHRS_QuatFromEuler(&a->q, &e);
+  }
+  ```
+
+- 需要**绝对航向**（不随上电方向变化）：必须加磁力计（如 AK09918），或融合轮速/舵机角，
+  这是 6 轴 IMU 做不到的。
+- 长时间比赛：在车停稳时（陀螺模长很小持续 1 s）重新标定一次零偏，可以消掉大部分温漂。
+
+### 5.4 安装方向不对（IMU 在车上转了角度）
+
+不用在应用层再转一次，直接改配置的安装方向：
 
 ```c
 bmi088_config_t cfg = BMI088_CONFIG_DEFAULT;
-/* 例：IMU 绕 Z 转了 90°：传感器 Y 轴 -> 机体 X 轴，传感器 X 轴 -> 机体 -Y 轴 */
-cfg.mount_axis[0] = 1; cfg.mount_sign[0] =  1;
-cfg.mount_axis[1] = 0; cfg.mount_sign[1] = -1;
-cfg.mount_axis[2] = 2; cfg.mount_sign[2] =  1;
+/* 例：IMU 相对车体绕 Z 轴转了 90°：
+ * 传感器 Y 轴 -> 车体 X 轴，传感器 X 轴 -> 车体 -Y 轴 */
+cfg.mount_axis[0] = 1;  cfg.mount_sign[0] =  1;
+cfg.mount_axis[1] = 0;  cfg.mount_sign[1] = -1;
+cfg.mount_axis[2] = 2;  cfg.mount_sign[2] =  1;
+
+BMI088_Init(&imu_dev, &bmi088_port_stm32, &cfg);
 ```
 
-注意 `mount_axis` 必须是右手系的合法置换，否则姿态会镜像。
+`mount_axis[i]` 表示“车体 i 轴取传感器的哪一轴”，`mount_sign` 是符号。
+必须是右手系合法置换（行列式 +1），否则姿态会镜像。默认 `{0,1,2}` / `{1,1,1}`。
 
 ---
 
-## 9. 性能
+## 6. 文件结构与数据流
 
-- Release（-Os，软浮点）下 `AHRS_Update()` 约 1 万条指令量级，估算 **0.15~0.25 ms/次**；
-  500 Hz 采样时约占 8~12% CPU，1 kHz 时约 15~25%。
-- `BMI088_Read()` 每次 3 段 SPI 共 18 字节，9 MHz 下约 20 µs。
-- 栈：`AHRS_Update()` 648 B + 调用链，2 KB 栈足够。
-- 内存：全局对象约 1 KB（滤波器协方差 3×3×3 + 应用状态），无动态分配。
+```
+Core/Inc/
+  bmi088.h             驱动：寄存器、配置、数据结构、API
+  bmi088_port.h        移植层接口（5 个回调）
+  bmi088_ahrs.h        姿态解算：四元数 + ESKF API 与参数
+  bmi088_app.h         应用层：初始化 / 定时任务 / 配置宏
+  vofa.h               VOFA+ JustFloat 发送
+  tim.h                TIM4（500 Hz 采样时基）
+Core/Src/
+  bmi088.c             驱动实现（SPI 时序、换算、安装方向重映射）
+  bmi088_port_stm32.c  STM32 HAL 移植层（SPI1 + PA4/PB0 片选）★移植只改这里
+  bmi088_ahrs.c        中值积分 + 卡尔曼滤波 + 四元数/欧拉角
+  bmi088_app.c         应用层：标定状态机、采样中断、VOFA 组帧
+  vofa.c
+  tim.c
+  main.c               只有 App_Init / App_Loop
+Tests/                 PC 端单元测试（不参与固件编译）
+```
+
+数据流：
+
+```
+TIM4 更新中断（500 Hz，优先级 1）
+  └─ BMI088_App_TIM_ISR()
+       ├─ BMI088_Read()      SPI 读一帧（约 20 µs）
+       └─ AHRS_Update()      中值积分 + 卡尔曼融合
+主循环
+  └─ BMI088_App_Loop()      50 Hz 组帧 → USART1 中断发送
+```
+
+状态机：
+
+```
+上电 → INIT ──初始化成功──→ CALIB ──收满 500 个静止样本──→ RUN
+         └────初始化失败────→ ERROR ──每 500 ms 重试──┘
+```
 
 ---
 
-## 10. 验证
+## 7. 算法说明
+
+### 7.1 坐标系约定
+
+- `q = [qw, qx, qy, qz]`：**机体系 → 世界系** 的旋转（右手系）；
+- 世界系 Z 轴竖直向上，重力加速度 `[0, 0, +g]`；
+- 静止水平放置时 BMI088 加速度计输出约 `[0, 0, +9.80665]`，与约定一致；
+- 欧拉角 ZYX 顺序：yaw（绕 Z）→ pitch（绕 Y）→ roll（绕 X）。
+
+### 7.2 中值积分
+
+一个周期内用前后两拍角速度的平均值作为等效角速度：
+
+```
+ω_mid = (ω(k-1) + ω(k)) / 2 − bias
+Δq    = [ cos(|ω_mid|dt/2), sin(|ω_mid|dt/2)·ω_mid/|ω_mid| ]
+q(k)  = normalize( q(k-1) ⊗ Δq )
+```
+
+相比直接用当前角速度积分（欧拉法），截断误差从 O(dt²) 降到 O(dt³)。
+小角度时 `sin/cos` 用泰勒展开，中断里没有三角函数。
+
+### 7.3 卡尔曼滤波（6 状态 ESKF）
+
+状态 `x = [δθ(3), δb(3)]`：姿态误差旋转矢量 + 陀螺零偏误差。
+
+```
+预测： δθ' = −[ω×]δθ − δb + n_θ ,  δb' = n_b
+       F = [ I−[ω×]dt   −I·dt ;  0   I ]
+       P' = F·P·Fᵀ + Q
+
+量测： h  = R(q)ᵀ·[0,0,1]            预测重力方向（机体系）
+       ν  = a/|a| − h                新息
+       H  = [h×]
+       S  = H·Pθθ·Hᵀ + R
+       K  = P·Hᵀ·S⁻¹
+       δθ̂ = K1·ν ,  δb̂ = K2·ν
+       q ← q ⊗ Δq(δθ̂) ,  bias ← bias + δb̂ ,  P ← (I−K·H)·P
+```
+
+对 3 维姿态误差做滤波（不是 4 维四元数协方差），避免了四元数范数方向的不可观状态，
+矩阵只有 3×3。`AHRS_Update()` 栈占用 648 字节。
+
+两个关键工程处理：
+
+1. **绕重力轴的修正被投影掉**：加速度计感知不到偏航，如果不投影，噪声会在 yaw 上慢慢积分；
+2. **零偏学习门控**：只有“模长非常接近 1g 且新息很小”的样本才更新零偏，
+   避免把刹车/转弯的动加速度误学成零偏（零偏学错会长时间污染姿态）。
+
+---
+
+## 8. 移植到其它工程
+
+### 8.1 分层
+
+```
+应用层  bmi088_app.c        ← STM32 相关（定时器、VOFA），可替换
+解算层  bmi088_ahrs.c       ← 纯 C，与硬件无关
+驱动层  bmi088.c            ← 纯 C，只调用 bmi088_port_t
+移植层  bmi088_port_stm32.c ← 唯一需要按平台改写的文件
+```
+
+### 8.2 移植层接口
+
+```c
+typedef struct bmi088_port
+{
+    void    (*cs_acc)(uint8_t level);       /* 1=释放(高), 0=选中(低) */
+    void    (*cs_gyro)(uint8_t level);
+    int32_t (*spi_transfer)(uint8_t *tx, uint8_t *rx, uint16_t len); /* 0=成功 */
+    void    (*delay_ms)(uint32_t ms);
+    void    (*init)(void);                  /* 可选：CS 引脚初始化，可为 NULL */
+} bmi088_port_t;
+```
+
+换 MCU / 换 SPI：复制 `bmi088_port_stm32.c`，把 HAL 调用替换成你的平台函数即可。
+如果只是换 SPI 外设或引脚，改 `hspi1`、`bmi088_port_init()` 和 `main.h` 里的
+`ACC_CS_*` / `GYRO_CS_*` 宏。
+
+### 8.3 时间基准
+
+`AHRS_Update()` 需要传入本次采样周期 `dt`（秒）。推荐：
+
+- 用 1 MHz 计数的定时器产生采样中断，中断里读 `CNT` 求差（本工程 `app_measure_dt()`）；
+- 中断周期足够稳定时，也可以直接传固定值 `1.0f / 采样率`。
+
+如果想把滤波从中断挪到主循环（Debug 或主循环很闲时）：
+
+```c
+static bmi088_t      imu;
+static bmi088_data_t imu_data;
+static ahrs_t        ahrs;
+
+volatile uint8_t imu_ready;
+volatile float   imu_dt;
+
+void TIM_ISR(void)                    /* 500 Hz */
+{
+    BMI088_Read(&imu, &imu_data);     /* 中断里只采样 */
+    imu_dt = 0.002f;
+    imu_ready = 1;
+}
+
+void main_loop(void)
+{
+    if (imu_ready) {
+        imu_ready = 0;
+        AHRS_Update(&ahrs, imu_data.gyro, imu_data.acc, imu_dt);
+    }
+}
+```
+
+### 8.4 本工程对 CubeMX 工程的改动
+
+| 文件 | 改动 |
+|---|---|
+| `bmi088_test.ioc` | 新增 TIM4（1 MHz 计数、ARR=1999 → 500 Hz 中断、优先级 1）；栈 0x400 → 0x800 |
+| `Core/Src/tim.c` `Core/Inc/tim.h` | CubeMX 生成 |
+| `Core/Src/stm32f1xx_it.c` | 增加 `TIM4_IRQHandler`，USER CODE 里调用 `BMI088_App_TIM_ISR()` |
+| `Core/Inc/stm32f1xx_hal_conf.h` | 打开 `HAL_TIM_MODULE_ENABLED` |
+| `STM32F103xx_FLASH.ld` | `_Min_Stack_Size = 0x800` |
+| `CMakeLists.txt` / `cmake/stm32cubemx/CMakeLists.txt` | 加入新源文件 |
+
+用 CubeMX 重新生成代码时，以上改动会保留：中断调用和 `BMI088_App_Init/Loop`
+都在 `USER CODE` 区内。
+
+---
+
+## 9. 测试与验证
 
 `Tests/` 下有两个不依赖硬件的测试：
 
@@ -382,17 +534,100 @@ cfg.mount_axis[2] = 2; cfg.mount_sign[2] =  1;
 .\Tests\run_host_tests.ps1
 ```
 
-- `test_bmi088`：用软件模拟的 BMI088 检查 SPI 时序、dummy 字节、软复位、量程换算、
-  安装方向重映射、错误码；
-- `test_ahrs`：四元数/欧拉角往返、积分精度、静止漂移、收敛速度、动态跟踪、门限。
+| 测试 | 内容 |
+|---|---|
+| `test_bmi088` | 用软件模拟的 BMI088 检查 SPI 时序（加速度计 dummy 字节、软复位、SPI 模式切换）、量程换算、安装方向重映射、错误码 |
+| `test_ahrs` | 四元数/欧拉角往返、常角速度积分精度、静止漂移、大初始误差收敛、动态跟踪、2g 门限 |
 
 当前默认参数下的结果：
 
 ```
-[euler]   err < 0.0001 deg
-[integ]   max attitude error 0.097 deg (10 s, |ω|=1.15 rad/s)
-[static]  roll+pitch max 0.15 deg, yaw max 0.25 deg (60 s)
-[converge] 20 deg -> <1 deg : 0.058 s
-[dynamic] roll+pitch mean 0.26 deg, max 1.06 deg
+[euler]    err < 0.0001 deg
+[integ]    max attitude error 0.097 deg   (10 s, |ω| = 1.15 rad/s)
+[static]   roll+pitch max 0.15 deg, yaw max 0.25 deg  (60 s)
+[converge] 20 deg → <1 deg : 0.058 s
+[dynamic]  roll+pitch mean 0.26 deg, max 1.06 deg
 PASS
 ```
+
+也可以传参数扫参：
+
+```bash
+./Tests/bin/test_ahrs.exe <q_angle> <q_bias> <r_accel>
+```
+
+---
+
+## 10. 资源占用
+
+| 项目 | 数值（Release，-Os） |
+|---|---|
+| 整机 Flash | 22.7 KB / 64 KB（含 HAL） |
+| 整机 RAM | 3.67 KB / 20 KB（含 2 KB 栈、512 B 堆） |
+| 库代码 | `bmi088.c` 1.5 KB、`bmi088_ahrs.c` 4.6 KB、`bmi088_app.c` 1.1 KB、`vofa.c` 0.2 KB |
+| `AHRS_Update()` | 约 0.15~0.25 ms/次（72 MHz、软浮点），500 Hz 约占 8~12% CPU |
+| `BMI088_Read()` | 约 20 µs/次（9 MHz SPI，18 字节） |
+| `AHRS_Update()` 栈 | 648 B（调用链约 800 B） |
+| 动态内存 | 无（全部静态分配） |
+
+> 上面是估算值，实际可在调试器里用 DWT 周期计数器测量。
+
+---
+
+## 11. 常见问题 FAQ
+
+**Q1：通道 14 一直是 3（ERROR），读不到 ID**
+
+- 查 3.3 V 供电、共地；
+- 查 SPI1：PA5/PA6/PA7、CS PA4/PB0 有没有接对、有没有接反；
+- 调试器看 `g_bmi088_app.init_status`：`-2` 加速度计 ID 不是 0x1E，`-3` 陀螺仪不是 0x0F，`-4` SPI 传输失败；
+- SPI 必须是 **Mode 3**（本工程已配置），9 MHz 以内。
+
+**Q2：VOFA 没有波形**
+
+- 数据格式是不是 **JustFloat**，波特率 **460800**；
+- PA9（TX）是否接到 USB 转串口的 RX；
+- 上电后先看状态通道：0/1 表示还在初始化/标定，3 表示初始化失败。
+
+**Q3：yaw 会自己旋转 / 慢慢漂**
+
+见 [5.3](#53-为什么-yaw-会自己旋转重点)。这是 6 轴 IMU 的固有限制，
+靠“上电静止标定 + 零偏估计”只能减小、不能消除。比赛用相对航向（发车前 yaw 置 0）。
+
+**Q4：急加速/急刹车时 pitch 或 roll 跳变**
+
+加速度计测的是“比力”，刹车时水平方向也有加速度，会被误认为重力方向。
+本库用 `acc_gate`（默认 3%）把模长明显偏离 1g 的样本跳过，0.3g 以上的持续加减速不会影响姿态；
+更小的加速度仍有少量倾斜误差，这是 6 轴 IMU 的固有限制。有轮速时可做向心加速度补偿。
+
+**Q5：放回桌面后姿态自己“转”一下才稳定**
+
+晃动过程中加速度模长不接近 1g，修正被门限跳过，姿态只靠陀螺积分；放下后门限恢复，
+滤波器用 0.5~1 s 把 roll/pitch 拉回重力方向。这期间欧拉角（尤其 yaw）会有一次明显变化，属正常现象。
+
+**Q6：Debug 构建下很慢 / 中断占用高**
+
+Debug 是 `-O0`，软浮点没优化。比赛用 Release；或把 `AHRS_Update()` 移到主循环（8.3）。
+
+**Q7：板子旋转安装怎么办？**
+
+改 `mount_axis` / `mount_sign`，见 5.4。
+
+**Q8：想 1 kHz 采样可以吗？**
+
+可以。把 TIM4 的 `Period` 改成 **999**（1 MHz / 1000 = 1 kHz，`dt` 自动适应），同时把陀螺 ODR
+提到 2000 Hz（`BMI088_GYRO_BW_532_2000` 或 `BMI088_GYRO_BW_230_2000`）、加速度计 ODR 至少
+1600 Hz（`BMI088_ACC_ODR_1600HZ`）。注意 CPU 占用会翻倍（约 15~25%）。
+
+**Q9：能用在别的芯片上吗？**
+
+能。`bmi088.c`、`bmi088_ahrs.c` 只依赖 `<stdint.h>` / `<math.h>`，移植层按 8.2 重写即可。
+姿态解算不依赖 float FPU，M0/M3/M4 都能跑（M4 有 FPU 会快很多）。
+
+---
+
+## 附：版本与许可
+
+- 本工程代码可自由用于学习与比赛；
+- BMI088 寄存器定义参考 Bosch BMI08x SensorAPI 与数据手册；
+- VOFA+ 协议：JustFloat，帧尾 `0x00 0x00 0x80 0x7F`。
