@@ -1,0 +1,4 @@
+﻿build
+mx.scratch
+Tests/bin
+!.settings
