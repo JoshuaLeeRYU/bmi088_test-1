@@ -5,6 +5,7 @@
 - `main()` 里只留 3 行调用；
 - 驱动、姿态解算都是纯 C，不含 HAL，换 MCU 只改一个移植层文件；
 - 附带 PC 端单元测试，不需要硬件就能验证算法。
+- 运行中可以调用 `BMI088_App_Recalibrate()`（按键/串口命令触发）重新标定零偏并把航向归零。
 
 > 本文档按「先跑起来 → 再看懂 → 最后移植/调参」的顺序组织。
 > 只想知道怎么用，看第 1、2 章；遇到问题看第 5 章；想了解原理看第 7 章。
@@ -66,6 +67,7 @@ cmake --build build/Release
 1. 上电后 **保持板子完全静止约 1 秒**（500 个静止样本的陀螺零偏标定）；
 2. 标定完成后自动进入运行状态，VOFA 通道 14 从 `1` 变成 `2`；
 3. 传感器没接好也不会死机：程序每 500 ms 重试一次，接好后自动恢复。
+4. 运行中想重新标定：调用一次 `BMI088_App_Recalibrate()`（按键用法见 2.4）。
 
 ### 1.4 VOFA+ 设置
 
@@ -155,6 +157,7 @@ if (g_bmi088_app.state == BMI088_APP_STATE_RUN) { /* 标定完成，数据可用
 | `AHRS_GetBias(&ahrs, bias)` | 取三轴陀螺零偏，rad/s |
 | `AHRS_Reset(&ahrs, acc, bias)` | 用当前加速度重新做水平对准（yaw 归 0） |
 | `AHRS_QuatToEuler / AHRS_QuatFromEuler` | 四元数 ↔ 欧拉角换算工具 |
+| `BMI088_App_Recalibrate()` | 请求重新标定零偏并重新水平对准（非阻塞，见 2.4） |
 
 ### 2.3 只想要驱动，或只想要算法
 
@@ -204,6 +207,83 @@ void AHRS_Step(const float gyro_rad_s[3], const float acc_m_s2[3], float dt)
 > 输入要求：`gyro` 单位 rad/s、`acc` 单位 m/s²，都是**机体系**；
 > 加速度静止时模长要接近 9.80665，否则会被模长门限跳过（见 4、5.3）。
 
+### 2.4 运行中重新标定（按键触发）
+
+运行一段时间后温度变了、或者想重新找一次水平，可以调用：
+
+```c
+int32_t BMI088_App_Recalibrate(void);   /* 非阻塞，可在主循环或按键中断里调用 */
+```
+
+它做的是“重新标定陀螺零偏 + 重新水平对准”：
+
+- 调用后只置一个请求标志，真正的动作在**下一个 TIM4 采样中断**里开始；
+- 状态机进入 `CALIB`（VOFA 通道 14 变成 `1`），重新收集 `BMI088_APP_CALIB_SAMPLES` 个
+  静止样本（默认 500 个，500 Hz 下约 1 秒）；
+- 收满后：用这些样本重新计算陀螺零偏，用加速度均值重新做水平对准
+  （roll/pitch 归位、**yaw 清零**），然后自动回到 `RUN`（通道 14 = `2`）；
+- 返回值：`BMI088_OK` = 请求已受理；`BMI088_ERR_PARAM` = 传感器还在 INIT/ERROR，未就绪；
+- 若超过 `BMI088_APP_CALIB_TIMEOUT_MS`（默认 5000 ms）还没收满静止样本，则自动放弃本次标定，
+  保持原来的零偏和姿态继续运行；把该宏设为 0 表示一直等待。上电首次标定不设超时。
+
+**按键接法**：把按键配成一个 GPIO 输入（上拉或下拉按你的电路），下面两种写法任选其一。
+
+方式一：主循环轮询（最简单，推荐）：
+
+```c
+#define KEY_PRESSED()  (HAL_GPIO_ReadPin(KEY_GPIO_Port, KEY_Pin) == GPIO_PIN_RESET) /* 低电平有效 */
+
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_SPI1_Init();
+    MX_USART1_UART_Init();
+    MX_TIM4_Init();
+
+    BMI088_App_Init();
+
+    while (1)
+    {
+        BMI088_App_Loop();
+
+        if (KEY_PRESSED())
+        {
+            HAL_Delay(20);                      /* 简单消抖 */
+            if (KEY_PRESSED())
+            {
+                (void)BMI088_App_Recalibrate(); /* 发起重新标定 */
+                while (KEY_PRESSED()) { }       /* 等松手，避免重复触发 */
+            }
+        }
+    }
+}
+```
+
+方式二：EXTI 外部中断（CubeMX 里把按键引脚配成 GPIO_EXTI，并打开对应 NVIC）：
+
+```c
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    if (GPIO_Pin == KEY_Pin)              /* KEY_Pin 换成你的按键宏 */
+    {
+        (void)BMI088_App_Recalibrate();   /* 只置标志，立即返回，适合放在中断里 */
+    }
+}
+```
+
+**使用时注意：**
+
+- 调用后要**保持车静止约 1 秒**，建议在发车前停稳后再按；
+- 标定期间姿态通道（roll/pitch/yaw/四元数）**暂停更新**，等通道 14 回到 `2` 再使用；
+  加速度/陀螺/温度通道仍实时更新，可在 VOFA 里确认板子是否真的静止；
+- 标定完成会把 **yaw 清零**，相当于同时做了一次“航向归零”；
+- 如果失败（静不下来）会超时回到 RUN，原来的零偏和姿态保留；
+- 调试器里看 `calib_done_count`（成功次数）和 `calib_abort_count`（超时放弃次数），
+  可确认按键请求是否真正生效；
+- 如果车正在用姿态做控制，建议只在停车时触发，或在调用前自己加一个“车速为 0”的判断。
+
 ---
 
 ## 3. 常用修改一览
@@ -219,6 +299,7 @@ void AHRS_Step(const float gyro_rad_s[3], const float acc_m_s2[3], float dt)
 | VOFA 上传频率（默认 50 Hz） | `Core/Inc/bmi088_app.h` | `BMI088_APP_VOFA_HZ` |
 | VOFA 通道数 | `Core/Inc/vofa.h` + `bmi088_app.c` | `DATA_NUM` 与 `app_vofa_send()` 里的 `Vofa_Data_Write` 对应修改 |
 | 标定采样数（默认 500 个） | `Core/Inc/bmi088_app.h` | `BMI088_APP_CALIB_SAMPLES` |
+| 运行中重新标定超时（默认 5000 ms） | `Core/Inc/bmi088_app.h` | `BMI088_APP_CALIB_TIMEOUT_MS`，0 = 一直等待 |
 | 滤波参数 | `Core/Inc/bmi088_ahrs.h`（或 `bmi088_app.h` 的 `BMI088_APP_AHRS_CFG`） | 改 `AHRS_CONFIG_DEFAULT`，整定方法见第 4 章 |
 
 ---
@@ -284,6 +365,9 @@ void AHRS_Step(const float gyro_rad_s[3], const float acc_m_s2[3], float dt)
 | `acc_used_count` | 其中用到加速度计的次数 | 静止时应 ≈ `sample_count` |
 | `read_error` | SPI 读失败次数 | 0 |
 | `dt` | 最近一次采样周期 | ≈ 0.002 s |
+| `calib_done_count` | 成功完成的标定次数（上电 + 按键） | 上电后 ≥1，每按一次 +1 |
+| `calib_abort_count` | 运行中重新标定超时放弃的次数 | 0 |
+| `calib_ticks` | 本次标定已经过的采样数（CALIB 时递增） | 完成后归零 |
 
 如果 `acc_used_count / sample_count` 明显小于 1，说明加速度计修正被门限大量跳过
 （振动或持续加减速），此时 roll/pitch 只靠陀螺积分，会慢慢漂——可以把 `acc_gate` 放宽。
@@ -319,11 +403,13 @@ yaw = ∫ (gyro_z − 零偏) dt
 
 **实用对策：**
 
-- 智能车只需**相对航向**：每次发车前把当前朝向置 0，用相对 yaw 控制。可以自己加一个函数
-  （不改滤波器内部，只旋转四元数）：
+- 智能车只需**相对航向**：每次发车前把当前朝向置 0，用相对 yaw 控制。
+  现在可以直接调用 `BMI088_App_Recalibrate()`（见 2.4，按键触发）：它重新做一次静止零偏标定 +
+  水平对准，并把 **yaw 清零**，相当于同时完成了“重新标定零偏”和“航向归零”。
+  如果只想把 yaw 清零、不想重新标定零偏，也可以自己加一个只旋转四元数的函数：
 
   ```c
-  /* 把当前朝向置为 0°，保留 roll/pitch。建议在标定完成后、发车前调用一次。 */
+  /* 只把当前朝向置为 0°，保留 roll/pitch，不重新标定零偏。 */
   void AHRS_ResetYaw(ahrs_t *a)
   {
       ahrs_euler_t e;
@@ -335,7 +421,8 @@ yaw = ∫ (gyro_z − 零偏) dt
 
 - 需要**绝对航向**（不随上电方向变化）：必须加磁力计（如 AK09918），或融合轮速/舵机角，
   这是 6 轴 IMU 做不到的。
-- 长时间比赛：在车停稳时（陀螺模长很小持续 1 s）重新标定一次零偏，可以消掉大部分温漂。
+- 长时间比赛/温度变化明显：车停稳后用按键触发 `BMI088_App_Recalibrate()` 重新标定一次，
+  可以消掉大部分温漂。
 
 ### 5.4 安装方向不对（IMU 在车上转了角度）
 
@@ -394,6 +481,10 @@ TIM4 更新中断（500 Hz，优先级 1）
 ```
 上电 → INIT ──初始化成功──→ CALIB ──收满 500 个静止样本──→ RUN
          └────初始化失败────→ ERROR ──每 500 ms 重试──┘
+
+RUN ──调用 BMI088_App_Recalibrate()（按键）──→ CALIB
+CALIB ──收满样本──→ RUN（更新零偏、重新水平对准、yaw 清零）
+CALIB ──超时（约 5 s，仅运行中触发）──→ RUN（保留原零偏与姿态）
 ```
 
 ---
@@ -562,9 +653,9 @@ PASS
 
 | 项目 | 数值（Release，-Os） |
 |---|---|
-| 整机 Flash | 22.7 KB / 64 KB（含 HAL） |
-| 整机 RAM | 3.67 KB / 20 KB（含 2 KB 栈、512 B 堆） |
-| 库代码 | `bmi088.c` 1.5 KB、`bmi088_ahrs.c` 4.6 KB、`bmi088_app.c` 1.1 KB、`vofa.c` 0.2 KB |
+| 整机 Flash | 23.0 KB / 64 KB（含 HAL） |
+| 整机 RAM | 3.70 KB / 20 KB（含 2 KB 栈、512 B 堆） |
+| 库代码 | `bmi088.c` 1.5 KB、`bmi088_ahrs.c` 4.6 KB、`bmi088_app.c` 1.3 KB、`vofa.c` 0.2 KB |
 | `AHRS_Update()` | 约 0.15~0.25 ms/次（72 MHz、软浮点），500 Hz 约占 8~12% CPU |
 | `BMI088_Read()` | 约 20 µs/次（9 MHz SPI，18 字节） |
 | `AHRS_Update()` 栈 | 648 B（调用链约 800 B） |
@@ -592,7 +683,8 @@ PASS
 **Q3：yaw 会自己旋转 / 慢慢漂**
 
 见 [5.3](#53-为什么-yaw-会自己旋转重点)。这是 6 轴 IMU 的固有限制，
-靠“上电静止标定 + 零偏估计”只能减小、不能消除。比赛用相对航向（发车前 yaw 置 0）。
+靠“上电静止标定 + 零偏估计”只能减小、不能消除。比赛用相对航向（发车前 yaw 置 0）；
+上电标定之后温度变了，可按键调用 `BMI088_App_Recalibrate()` 重新标定（见 2.4）。
 
 **Q4：急加速/急刹车时 pitch 或 roll 跳变**
 
@@ -623,6 +715,11 @@ Debug 是 `-O0`，软浮点没优化。比赛用 Release；或把 `AHRS_Update()
 
 能。`bmi088.c`、`bmi088_ahrs.c` 只依赖 `<stdint.h>` / `<math.h>`，移植层按 8.2 重写即可。
 姿态解算不依赖 float FPU，M0/M3/M4 都能跑（M4 有 FPU 会快很多）。
+
+**Q10：怎么用按键重新标定？**
+
+调用 `BMI088_App_Recalibrate()` 即可，主循环轮询按键或 EXTI 回调里调用都行，
+完整示例、状态变化和超时行为见 [2.4](#24-运行中重新标定按键触发)。
 
 ---
 

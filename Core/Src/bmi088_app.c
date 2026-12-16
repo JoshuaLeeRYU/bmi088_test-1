@@ -38,17 +38,32 @@ static float app_timer_hz(void)
     return (float)pclk1 / (float)(htim4.Init.Prescaler + 1U);
 }
 
-/** 启动采样：清零标定累加器，进入 CALIB 状态 */
-static void app_start(void)
+/** 开始（或重新开始）一次静止标定：清空累加器并进入 CALIB 状态。
+ *  from_run = 1 表示由运行中的请求触发，超时后可以退回 RUN。 */
+static void app_calib_begin(bmi088_app_t *app, uint8_t from_run)
 {
-    bmi088_app_t *app = &g_bmi088_app;
-
     for (int i = 0; i < 3; i++)
     {
         app->gyro_sum[i] = 0.0f;
         app->acc_sum[i] = 0.0f;
     }
     app->calib_count = 0U;
+    app->calib_ticks = 0U;
+    app->calib_from_run = from_run;
+    app->calib_timeout_ticks = 0U;
+    if (from_run != 0U)
+    {
+        app->calib_timeout_ticks = (uint32_t)((float)BMI088_APP_CALIB_TIMEOUT_MS *
+                                              app->sample_hz / 1000.0f);
+    }
+    app->state = BMI088_APP_STATE_CALIB;
+}
+
+/** 启动采样：清除运行状态并进入 CALIB 状态 */
+static void app_start(void)
+{
+    bmi088_app_t *app = &g_bmi088_app;
+
     app->sample_count = 0U;
     app->acc_used_count = 0U;
     app->read_error = 0U;
@@ -57,7 +72,7 @@ static void app_start(void)
     app->last_cnt = 0U;
     memset(&app->data, 0, sizeof(app->data));
 
-    app->state = BMI088_APP_STATE_CALIB;
+    app_calib_begin(app, 0U);
     HAL_TIM_Base_Start_IT(&htim4);
 }
 
@@ -99,16 +114,16 @@ static void app_calib_update(void)
 {
     bmi088_app_t *app = &g_bmi088_app;
 
+    app->calib_ticks++;
+
     if (BMI088_Read(&app->imu, &app->data) != BMI088_OK)
     {
         app->read_error++;
-        return;
     }
-
-    if (fabsf(sqrtf(app->data.acc[0] * app->data.acc[0] +
-                    app->data.acc[1] * app->data.acc[1] +
-                    app->data.acc[2] * app->data.acc[2]) / APP_GRAVITY_F - 1.0f)
-        < BMI088_APP_CALIB_GATE)
+    else if (fabsf(sqrtf(app->data.acc[0] * app->data.acc[0] +
+                         app->data.acc[1] * app->data.acc[1] +
+                         app->data.acc[2] * app->data.acc[2]) / APP_GRAVITY_F - 1.0f)
+             < BMI088_APP_CALIB_GATE)
     {
         for (int i = 0; i < 3; i++)
         {
@@ -132,9 +147,24 @@ static void app_calib_update(void)
 
         AHRS_Init(&app->ahrs, &cfg, acc0, bias);
 
+        app->calib_done_count++;
+        app->calib_from_run = 0U;
         app->sample_count = 0U;
         app->acc_used_count = 0U;
         app->dt_valid = 0U;
+        app->state = BMI088_APP_STATE_RUN;
+        return;
+    }
+
+    /* 运行中触发的重新标定：超时仍未收满静止样本则放弃，保持原状态恢复 RUN */
+    if ((app->calib_from_run != 0U) && (app->calib_timeout_ticks != 0U) &&
+        (app->calib_ticks >= app->calib_timeout_ticks))
+    {
+        app->calib_abort_count++;
+        app->calib_from_run = 0U;
+        app->calib_count = 0U;
+        app->dt_valid = 0U;
+        app->ahrs.has_prev = 0U;    /* 丢弃标定前的旧角速度，下一拍不做中值 */
         app->state = BMI088_APP_STATE_RUN;
     }
 }
@@ -209,6 +239,10 @@ int32_t BMI088_App_Init(void)
     g_bmi088_app.state = BMI088_APP_STATE_INIT;
     g_bmi088_app.timer_hz = app_timer_hz();
     g_bmi088_app.ahrs.q.w = 1.0f;     /* 标定完成前先给一个合法的单位四元数 */
+    {
+        uint32_t period = __HAL_TIM_GET_AUTORELOAD(&htim4) + 1U;
+        g_bmi088_app.sample_hz = g_bmi088_app.timer_hz / (float)period;
+    }
 
     g_bmi088_app.init_status = BMI088_Init(&g_bmi088_app.imu, &bmi088_port_stm32, &cfg);
 
@@ -251,8 +285,38 @@ void BMI088_App_Loop(void)
     }
 }
 
+int32_t BMI088_App_Recalibrate(void)
+{
+    bmi088_app_state_t st = g_bmi088_app.state;
+
+    if ((st != BMI088_APP_STATE_RUN) && (st != BMI088_APP_STATE_CALIB))
+    {
+        return BMI088_ERR_PARAM;      /* 传感器还没有初始化成功 */
+    }
+
+    g_bmi088_app.calib_request = 1U;
+    return BMI088_OK;
+}
+
 void BMI088_App_TIM_ISR(void)
 {
+    bmi088_app_t *app = &g_bmi088_app;
+
+    /* 收到重新标定请求：从本次采样开始重新收集静止样本 */
+    if (app->calib_request != 0U)
+    {
+        app->calib_request = 0U;
+        if (app->state == BMI088_APP_STATE_RUN)
+        {
+            app_calib_begin(app, 1U);
+        }
+        else if (app->state == BMI088_APP_STATE_CALIB)
+        {
+            /* 标定过程中再次请求：只重新开始收集，是否可超时沿用原来源 */
+            app_calib_begin(app, app->calib_from_run);
+        }
+    }
+
     switch (g_bmi088_app.state)
     {
         case BMI088_APP_STATE_CALIB:

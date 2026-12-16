@@ -87,7 +87,7 @@ typedef struct
 
 #define AHRS_CONFIG_DEFAULT                                                     \
     {                                                                           \
-        1.0e-6f, 1.0e-7f, 1.0e-2f, 0.03f, 0.2f                                  \
+        1.0e-2f, 1.0e-6f, 1.0e-2f, 0.03f, 0.2f                                  \
     }
 
 /** 姿态解算对象（静态分配） */
